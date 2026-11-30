@@ -80,10 +80,10 @@ jobs:
           git remote add upstream \
             "https://github.com/${UPSTREAM_REPOSITORY}.git"
 
-          git fetch upstream \
+          git fetch --force --no-tags upstream \
             "refs/tags/${TAG}:refs/tags/${TAG}"
 
-          git checkout --detach "${TAG}"
+          git checkout --detach "refs/tags/${TAG}"
 
           echo
           echo "=== Source being built ==="
