@@ -2585,6 +2585,98 @@ func TestDownloader_AutoExtractWithDeleteAfterExtract(t *testing.T) {
 	}
 }
 
+// TestDownloader_GlobalDeleteAfterExtract tests that the global delete-after-extract
+// setting applies to tasks following the global archive settings, but not to
+// tasks that set auto-extract explicitly.
+func TestDownloader_GlobalDeleteAfterExtract(t *testing.T) {
+	tests := []struct {
+		name        string
+		autoExtract *bool
+		wantDeleted bool
+	}{
+		{"follows global settings", nil, true},
+		{"explicit auto-extract keeps archive", util.BoolPtr(true), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempDir, err := os.MkdirTemp("", "global_delete_extract_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(tempDir)
+
+			zipPath := tempDir + "/archive.zip"
+			if err := createTestArchiveWithMultipleFiles(zipPath, 2); err != nil {
+				t.Fatal(err)
+			}
+			server := startTestArchiveServer(zipPath)
+			defer server.Close()
+
+			downloader := NewDownloader(nil)
+			if err := downloader.Setup(); err != nil {
+				t.Fatal(err)
+			}
+			defer downloader.Clear()
+
+			cfg, err := downloader.GetConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Archive = &base.ArchiveConfig{AutoExtract: true, DeleteAfterExtract: true}
+			if err := downloader.PutConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			extractDoneCh := make(chan ExtractStatus, 1)
+			var extractDoneOnce sync.Once
+			downloader.Listener(func(event *Event) {
+				if event.Key == EventKeyProgress && event.Task != nil && event.Task.Progress != nil {
+					status := event.Task.Progress.ExtractStatus
+					if status == ExtractStatusDone || status == ExtractStatusError {
+						extractDoneOnce.Do(func() { extractDoneCh <- status })
+					}
+				}
+			})
+
+			downloadDir := tempDir + "/downloads"
+			_, err = downloader.CreateDirect(&base.Request{
+				URL: "http://" + server.Addr().String() + "/archive.zip",
+			}, &base.Options{
+				Path: downloadDir,
+				Name: "archive.zip",
+				Extra: http.OptsExtra{
+					Connections: 1,
+					AutoExtract: tt.autoExtract,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case status := <-extractDoneCh:
+				if status != ExtractStatusDone {
+					t.Fatalf("extract status = %v, want %v", status, ExtractStatusDone)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Extraction timed out")
+			}
+			time.Sleep(200 * time.Millisecond)
+
+			_, err = os.Stat(downloadDir + "/archive.zip")
+			if tt.wantDeleted && !os.IsNotExist(err) {
+				t.Errorf("Expected archive to be deleted after extraction, stat err: %v", err)
+			}
+			if !tt.wantDeleted && err != nil {
+				t.Errorf("Expected archive to be kept: %v", err)
+			}
+			if _, err := os.Stat(downloadDir + "/test_0.txt"); err != nil {
+				t.Errorf("Expected extracted file to exist: %v", err)
+			}
+		})
+	}
+}
+
 // TestDownloader_AutoExtractError tests the auto-extract error handling path
 func TestDownloader_AutoExtractError(t *testing.T) {
 	// Create a temporary directory for the test
@@ -4318,8 +4410,8 @@ func TestDownloader_TaskGroupDirectoryValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.ParentID == second.ParentID || d.groups[second.ParentID].Name != "folder (1)" || d.groups[second.ParentID].Path != filepath.Join(root, "folder (1)") {
-		t.Fatalf("group identity/dedup failed: %+v", second)
+	if first.ParentID == second.ParentID || d.groups[second.ParentID].Name != "folder" || d.groups[second.ParentID].Path != filepath.Join(root, "folder") {
+		t.Fatalf("same-name group did not reuse directory: %+v", second)
 	}
 	batch := taskGroupBatch(root, 2)
 	batch.Reqs[0].Opts = &base.Options{Path: filepath.Join(root, "nested")}
@@ -4349,20 +4441,25 @@ func TestDownloader_TaskGroupConcurrentNames(t *testing.T) {
 			errs <- err
 		}()
 	}
-	ids, paths := map[string]bool{}, map[string]bool{}
+	ids := map[string]bool{}
+	var path string
 	for range 4 {
 		result := <-results
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
 		d.lock.Lock()
-		path := d.groups[result.ParentID].Path
+		groupPath := d.groups[result.ParentID].Path
 		d.lock.Unlock()
-		if ids[result.ParentID] || paths[path] {
-			t.Fatal("concurrent groups share identity/directory")
+		if ids[result.ParentID] {
+			t.Fatal("concurrent groups share identity")
+		}
+		if path == "" {
+			path = groupPath
+		} else if groupPath != path {
+			t.Fatalf("same-name groups split directories: %s vs %s", path, groupPath)
 		}
 		ids[result.ParentID] = true
-		paths[path] = true
 	}
 }
 
@@ -4517,8 +4614,8 @@ func TestDownloader_TaskGroupForceRetryPathReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.groups[first.ParentID].Path == d.groups[second.ParentID].Path {
-		t.Fatal("reserved metadata path was reused")
+	if d.groups[first.ParentID].Path != d.groups[second.ParentID].Path {
+		t.Fatal("same-name group did not reuse the reserved directory")
 	}
 	marker := filepath.Join(d.groups[second.ParentID].Path, "second-group.txt")
 	if err := os.WriteFile(marker, []byte("retain"), 0600); err != nil {
@@ -4529,6 +4626,77 @@ func TestDownloader_TaskGroupForceRetryPathReuse(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("old group cleanup deleted new group file", err)
+	}
+}
+
+func TestDownloader_TaskGroupDeletePreservesSharedFiles(t *testing.T) {
+	server := httptest.NewServer(gohttp.HandlerFunc(func(w gohttp.ResponseWriter, r *gohttp.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	}))
+	t.Cleanup(server.Close)
+
+	d := NewDownloader(&DownloaderConfig{
+		Storage: NewMemStorage(), StorageDir: t.TempDir(), TempDir: t.TempDir(),
+	})
+	if err := d.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	root := t.TempDir()
+	sharedFile := filepath.Join(root, "folder", "file.txt")
+
+	create := func(item *base.CreateTaskBatchItem) *CreateTaskBatchResult {
+		t.Helper()
+		result, err := d.CreateDirectBatchWithResult(&base.CreateTaskBatch{
+			Group: true, GroupName: "folder", Opts: &base.Options{Path: root},
+			Reqs: []*base.CreateTaskBatchItem{item},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	deleteGroup := func(result *CreateTaskBatchResult, force bool) {
+		t.Helper()
+		if err := d.Delete(&TaskFilter{IDs: []string{result.ParentID}}, force); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkFirstFile := func() {
+		t.Helper()
+		got, err := os.ReadFile(sharedFile)
+		if err != nil || string(got) != "/first/file.txt" {
+			t.Fatalf("first group's file = %q, %v", got, err)
+		}
+	}
+	first := create(&base.CreateTaskBatchItem{Req: &base.Request{URL: server.URL + "/first/file.txt"}})
+	waitForTaskStatus(t, d, first.TaskIDs[0], base.DownloadStatusDone, 5*time.Second)
+	checkFirstFile()
+
+	d.lock.Lock()
+	d.cfg.MaxRunning = 0
+	d.lock.Unlock()
+	resolved, err := d.Resolve(&base.Request{URL: server.URL + "/second/file.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := create(&base.CreateTaskBatchItem{Rid: resolved.ID})
+	queued := d.GetTask(second.TaskIDs[0])
+	if d.taskStatus(queued) != base.DownloadStatusWait || !queued.NeedsPreparation {
+		t.Fatal("expected a queued task with an unprepared download path")
+	}
+	deleteGroup(second, true)
+	checkFirstFile()
+
+	setMaxRunning(t, d, 1)
+	third := create(&base.CreateTaskBatchItem{Req: &base.Request{URL: server.URL + "/third/other.txt"}})
+	waitForTaskStatus(t, d, third.TaskIDs[0], base.DownloadStatusDone, 5*time.Second)
+	deleteGroup(first, false)
+	deleteGroup(third, true)
+	checkFirstFile()
+	thirdFile := filepath.Join(root, "folder", "other.txt")
+	if _, err := os.Stat(thirdFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("third group's file remains after deletion: %v", err)
 	}
 }
 
@@ -4743,8 +4911,12 @@ func TestDownloader_TaskGroupSeparateBatchCreatesSeparateGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.ParentID == second.ParentID || d.groups[first.ParentID].Path == d.groups[second.ParentID].Path {
-		t.Fatalf("separate batch calls shared a group: first=%+v second=%+v", first, second)
+	if first.ParentID == second.ParentID {
+		t.Fatalf("separate batch calls merged into one group: first=%+v second=%+v", first, second)
+	}
+	// Same-name groups share the directory by design; only identities differ.
+	if d.groups[first.ParentID].Path != d.groups[second.ParentID].Path {
+		t.Fatalf("same-name groups split directories: %s vs %s", d.groups[first.ParentID].Path, d.groups[second.ParentID].Path)
 	}
 	if d.GetTask(second.TaskIDs[0]).ParentID != second.ParentID {
 		t.Fatal("second batch member has wrong group")
