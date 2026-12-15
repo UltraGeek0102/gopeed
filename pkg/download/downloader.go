@@ -913,7 +913,7 @@ func (d *Downloader) createTaskGroup(name, parentPath string) (*TaskGroup, bool,
 	if strings.ContainsAny(name, `:*?"<>|`) || strings.HasSuffix(name, ".") {
 		return nil, false, errors.New("invalid task group name")
 	}
-	name = util.SafeFilename(name)
+	name = util.FilenameLimitForDir(parentPath).SafeFilename(name)
 	if name == "" || name == "." || name == ".." {
 		return nil, false, errors.New("invalid task group name")
 	}
@@ -2376,6 +2376,11 @@ func (d *Downloader) doCreate(f fetcher.Fetcher, opts *base.Options, groupID str
 	if err != nil {
 		return
 	}
+	if validator, ok := f.(fetcher.PathValidator); ok {
+		if err = validator.ValidatePath(d.resolveValidationDir(f.Meta(), groupID)); err != nil {
+			return "", err
+		}
+	}
 	task := NewTask()
 	task.ParentID = groupID
 	task.fetcherManager = fm
@@ -2424,6 +2429,25 @@ func (d *Downloader) doCreate(f fetcher.Fetcher, opts *base.Options, groupID str
 	}()
 
 	return
+}
+
+func (d *Downloader) resolveValidationDir(meta *fetcher.FetcherMeta, groupID string) string {
+	if meta == nil || meta.Opts == nil {
+		return ""
+	}
+	var group *TaskGroup
+	if groupID != "" {
+		d.lock.Lock()
+		group = d.groups[groupID]
+		d.lock.Unlock()
+	}
+	if dir, err := d.decideDownloadDirForTask(meta.Opts, meta.Res, group); err == nil && dir != "" {
+		return dir
+	}
+	if meta.Opts.Path != "" {
+		return util.ReplacePathPlaceholders(meta.Opts.Path)
+	}
+	return ""
 }
 
 // httpSizeOptions keeps estimates out of other protocols, including HLS URLs
@@ -2530,24 +2554,23 @@ func (d *Downloader) prepareTask(task *Task) error {
 	preparedMeta.Opts.Path = dir
 
 	if task.fetcherManager.AutoRename() {
-		preparedMeta.Opts.Name = util.SafeFilename(preparedMeta.Opts.Name)
-		// check if the download file is duplicated and rename it automatically.
-		if preparedMeta.Res.Name != "" {
-			preparedMeta.Res.Name = util.SafeFilename(preparedMeta.Res.Name)
-			fullDirPath := preparedMeta.FolderPath()
-			newName, err := util.CheckDuplicateAndRename(fullDirPath)
-			if err != nil {
-				return err
-			}
-			preparedMeta.Opts.Name = newName
-		} else {
-			preparedMeta.Res.Files[0].Name = util.SafeFilename(preparedMeta.Res.Files[0].Name)
-			fullFilePath := preparedMeta.SingleFilepath()
-			newName, err := util.CheckDuplicateAndRename(fullFilePath)
-			if err != nil {
-				return err
-			}
-			preparedMeta.Opts.Name = newName
+		// Single files can have a relative subdirectory on another volume.
+		parent := dir
+		resourceName := &preparedMeta.Res.Name
+		if *resourceName == "" {
+			file := preparedMeta.Res.Files[0]
+			parent = filepath.Join(dir, file.Path)
+			resourceName = &file.Name
+		}
+		limit := util.FilenameLimitForDir(parent)
+		name := preparedOpts.Name
+		if name == "" {
+			name = *resourceName
+		}
+		*resourceName = limit.SafeFilename(*resourceName)
+		preparedOpts.Name, err = limit.UniqueName(parent, name)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -2638,7 +2661,12 @@ func (d *Downloader) doStart(task *Task) (err error) {
 		}
 		resolvedHere := task.Meta.Res == nil
 		if resolvedHere {
-			err := task.fetcher.Resolve(task.Meta.Req)
+			resolving := task.fetcher
+			if !d.setResolving(task, generation, resolving) {
+				return nil
+			}
+			err := resolving.Resolve(task.Meta.Req)
+			d.clearResolving(task, resolving)
 			if err != nil {
 				return err
 			}
@@ -2646,6 +2674,15 @@ func (d *Downloader) doStart(task *Task) (err error) {
 				return nil
 			}
 			task.Meta.Res = task.fetcher.Meta().Res
+		} else if loader, ok := task.fetcher.(fetcher.MetadataLoader); ok {
+			// A restored task is resolved but its fetcher may still need the
+			// metadata. Wait for it here, where a pause can cancel the wait.
+			if err := d.loadMetadata(task, generation, loader); err != nil {
+				return err
+			}
+			if !d.taskIsRunningGeneration(task, generation) {
+				return nil
+			}
 		}
 
 		if task.NeedsPreparation {
@@ -2757,7 +2794,61 @@ func (d *Downloader) doPauseForScheduling(task *Task) (bool, error) {
 	return queued, nil
 }
 
+// setResolving records the fetcher that is about to resolve, so a pause can
+// abort it. It reports false when the task is no longer running that generation.
+func (d *Downloader) setResolving(task *Task, generation uint64, f fetcher.Fetcher) bool {
+	task.statusLock.Lock()
+	defer task.statusLock.Unlock()
+	if task.lifetime.deleted.Load() || task.Status != base.DownloadStatusRunning || task.runGeneration != generation {
+		return false
+	}
+	task.resolving = f
+	return true
+}
+
+func (d *Downloader) clearResolving(task *Task, f fetcher.Fetcher) {
+	task.statusLock.Lock()
+	defer task.statusLock.Unlock()
+	if task.resolving == f {
+		task.resolving = nil
+	}
+}
+
+// loadMetadata runs the loader with a context that a pause cancels. It does
+// nothing when the task is no longer running that generation.
+func (d *Downloader) loadMetadata(task *Task, generation uint64, loader fetcher.MetadataLoader) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	task.statusLock.Lock()
+	if task.lifetime.deleted.Load() || task.Status != base.DownloadStatusRunning || task.runGeneration != generation {
+		task.statusLock.Unlock()
+		return nil
+	}
+	task.cancelLoad = cancel
+	task.statusLock.Unlock()
+
+	// Only the holder of task.lock sets cancelLoad, so it is still ours.
+	defer func() {
+		task.statusLock.Lock()
+		task.cancelLoad = nil
+		task.statusLock.Unlock()
+	}()
+	return loader.LoadMetadata(ctx)
+}
+
 func (d *Downloader) preparePause(task *Task) (generation uint64, isReturn bool, err error) {
+	var resolving fetcher.Fetcher
+	defer func() {
+		// Resolve may wait without a limit (a magnet without peers), and the
+		// start handler holds task.lock meanwhile. Closing the fetcher ends the
+		// wait, the next start builds a fresh one.
+		if resolving != nil {
+			if closeErr := resolving.Close(); closeErr != nil {
+				d.Logger.Warn().Err(closeErr).Msgf("close resolving fetcher failed, task id: %s", task.ID)
+			}
+		}
+	}()
 	isReturn, err = d.statusMut(task, func() (isReturn bool, err error) {
 		if task.Status == base.DownloadStatusPause || task.Status == base.DownloadStatusDone || task.Status == base.DownloadStatusError {
 			isReturn = true
@@ -2768,6 +2859,14 @@ func (d *Downloader) preparePause(task *Task) (generation uint64, isReturn bool,
 		task.runGeneration++
 		generation = task.runGeneration
 		task.timer.Pause()
+		if task.cancelLoad != nil {
+			task.cancelLoad()
+		}
+		if task.resolving != nil {
+			resolving = task.resolving
+			task.resolving = nil
+			task.lifetime.restoreFetcher.Store(true)
+		}
 		return
 	})
 	if err != nil {
