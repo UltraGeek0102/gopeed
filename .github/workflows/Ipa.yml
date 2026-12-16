@@ -14,7 +14,7 @@ permissions:
 jobs:
   build-ios:
     name: Build Latest iOS IPA
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       # ------------------------------------------------------------
