@@ -13,6 +13,7 @@ import '../../../../shared/widgets/app_tooltip.dart';
 import '../../application/pending_download.dart';
 import 'create_task_action_buttons.dart';
 import 'resolve_file_tree.dart';
+import 'download_option_picker.dart';
 import '../../../../shared/widgets/app_dialog.dart';
 
 Future<bool> showResolveDownloadsDialog(
@@ -20,21 +21,36 @@ Future<bool> showResolveDownloadsDialog(
   required List<PendingDownload> sources,
   required GopeedService service,
   ValueChanged<List<PendingDownload>>? onBatchCreated,
+  FutureOr<void> Function(List<DownloadSubmission>)? onSubmissionCompleted,
 }) async {
   final dialog = showAppDialog<bool>(
     context: context,
     barrierDismissable: false,
-    builder: (_) => _ResolveDownloadsDialog(sources: sources, service: service, onBatchCreated: onBatchCreated),
+    // A dialog can run in its own desktop window or outside the page Scaffold.
+    builder: (_) => DrawerOverlay(
+      child: _ResolveDownloadsDialog(
+        sources: sources,
+        service: service,
+        onBatchCreated: onBatchCreated,
+        onSubmissionCompleted: onSubmissionCompleted,
+      ),
+    ),
   );
   return await dialog.future == true;
 }
 
 class _ResolveDownloadsDialog extends StatefulWidget {
-  const _ResolveDownloadsDialog({required this.sources, required this.service, required this.onBatchCreated});
+  const _ResolveDownloadsDialog({
+    required this.sources,
+    required this.service,
+    required this.onBatchCreated,
+    required this.onSubmissionCompleted,
+  });
 
   final List<PendingDownload> sources;
   final GopeedService service;
   final ValueChanged<List<PendingDownload>>? onBatchCreated;
+  final FutureOr<void> Function(List<DownloadSubmission>)? onSubmissionCompleted;
 
   @override
   State<_ResolveDownloadsDialog> createState() => _ResolveDownloadsDialogState();
@@ -48,6 +64,7 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
   bool _cancelled = false;
   bool _submitting = false;
   String? _errorText;
+  List<DownloadSubmission>? _plan;
 
   @override
   void initState() {
@@ -79,8 +96,10 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
   }
 
   void _prepareRename(PendingDownload source) {
-    if (source.files.length != 1 || source.isBt || (source.isFtp && source.result!.res.name.isNotEmpty)) return;
-    final original = source.files.single.name;
+    if (source.files.length != 1 || source.isBt || (source.isFtp && source.result!.res.name.isNotEmpty)) {
+      return;
+    }
+    final original = source.fileName(0);
     if (original.isEmpty) return;
     _originalFileName = original;
     var draft = source.options.name;
@@ -112,13 +131,18 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
   }
 
   Future<void> _submit() async {
-    if (_submitting || widget.sources.any((source) => source.loading)) return;
+    if (_submitting || widget.sources.any((source) => source.loading || source.invalidSelection)) {
+      return;
+    }
     if (_originalFileName != null) {
       final name = _renameController.text.trim();
       widget.sources.single.options.name = name == _originalFileName ? '' : name;
     }
-    final batches = planDownloads(widget.sources);
-    if (batches.isEmpty) return;
+    final plan = _plan ??= planDownloads(widget.sources);
+    if (plan.isEmpty) return;
+    for (final batch in plan) {
+      batch.refreshRequest();
+    }
     setState(() {
       _submitting = true;
       _errorText = null;
@@ -126,15 +150,21 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
         source.createError = null;
       }
     });
-    for (final batch in batches) {
+    for (final batch in plan.where((batch) => !batch.created)) {
       await batch.submit(widget.service);
       if (!mounted) return;
-      if (batch.sources.every((source) => source.created)) {
+      if (batch.created) {
         widget.onBatchCreated?.call(batch.sources);
       }
     }
     final errors = widget.sources.map((source) => source.createError).whereType<String>().toSet();
     if (errors.isEmpty) {
+      try {
+        await widget.onSubmissionCompleted?.call(plan);
+      } catch (error) {
+        debugPrint('Unable to open download progress window: $error');
+      }
+      if (!mounted) return;
       await closeOverlay(context, true);
     } else {
       setState(() {
@@ -144,19 +174,48 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
     }
   }
 
+  Future<void> _refreshOptions() async {
+    final refresh = Future.wait(widget.sources.map((source) => source.refreshOptions(widget.service)));
+    setState(() => _errorText = null);
+    await refresh;
+    if (!mounted || _cancelled) return;
+    setState(() {
+      _errorText = widget.sources.map((s) => s.previewError).whereType<String>().firstOrNull;
+      if (widget.sources.length != 1) return;
+      final source = widget.sources.single;
+      if (source.files.length != 1) {
+        _originalFileName = null;
+        return;
+      }
+      if (_originalFileName == null) {
+        _prepareRename(source);
+        return;
+      }
+      final next = widget.sources.single.fileName(0);
+      if (_renameController.text == _originalFileName) _renameController.text = next;
+      _originalFileName = next;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final screen = MediaQuery.sizeOf(context);
     final canCreate =
         !_submitting &&
-        !widget.sources.any((source) => source.loading) &&
+        !widget.sources.any((source) => source.loading || source.invalidSelection) &&
         widget.sources.any((source) => source.hasSelection);
+    final compact = screen.width < 480;
+    final options = IgnorePointer(
+      ignoring: _submitting || widget.sources.any((s) => s.updating || s.loading),
+      child: ResourceOptionBar(sources: widget.sources, onChanged: _refreshOptions),
+    );
     return AlertDialog(
       barrierColor: Colors.transparent,
-      padding: const EdgeInsets.all(18),
+      padding: EdgeInsets.symmetric(horizontal: screen.width < 360 ? 8 : 18, vertical: 18),
       title: Row(
         children: [
-          Expanded(child: Text(context.l10n.resolvedFiles)),
+          Text(context.l10n.resolvedFiles, maxLines: 1, overflow: TextOverflow.ellipsis),
+          Expanded(child: compact ? const SizedBox.shrink() : options),
           AppTooltip(
             message: context.l10n.close,
             child: GhostButton(
@@ -173,12 +232,14 @@ class _ResolveDownloadsDialogState extends State<_ResolveDownloadsDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (compact) options,
             SizedBox(
               height: (screen.height * 0.48).clamp(120.0, 440.0),
               child: IgnorePointer(
-                ignoring: _submitting,
+                ignoring: _submitting || widget.sources.any((s) => s.updating),
                 child: ResolveFileTree(
                   sources: List.of(widget.sources),
+                  onOptionsChanged: _refreshOptions,
                   onSelectionChanged: (selection) {
                     final selectedBySource = <String, List<int>>{};
                     for (final (sourceId, index) in selection) {

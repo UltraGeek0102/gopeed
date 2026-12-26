@@ -46,6 +46,7 @@ class LocalAppCapabilities {
       AppRouter.showDownloadingTasks();
       return const RpcUnit();
     });
+    registry.bind(NavigationMethods.openDownloadProgress, AppRouter.openDownloadProgress);
     capabilities = AppCapabilities(LocalCapabilityInvoker(registry));
   }
 
@@ -98,6 +99,11 @@ void _bindGopeed(CapabilityRegistry registry, _ConfigStore configStore) {
       (p) => api.getMirrorCandidates(p['provider'] as String, p['url'] as String),
     )
     ..bind(GopeedMethods.resolve, api.resolve)
+    ..bind(GopeedMethods.updateResolveOptions, api.updateResolveOptions)
+    ..bind(GopeedMethods.releasePreview, (id) async {
+      await api.releasePreview(id);
+      return const RpcUnit();
+    })
     ..bind(GopeedMethods.releaseResolve, (id) async {
       await api.releaseResolve(id);
       return const RpcUnit();
@@ -191,6 +197,7 @@ class _ConfigStore {
     return _run(() async {
       final latest = await api.getConfig();
       snapshot.extra.createHistory = latest.extra.createHistory;
+      snapshot.extra.recentDownloadDirectories = latest.extra.recentDownloadDirectories;
       snapshot.extra.lastDeleteTaskKeep = latest.extra.lastDeleteTaskKeep;
       await api.putConfig(snapshot);
     });
@@ -206,6 +213,12 @@ class _ConfigStore {
     final history = List<String>.of(extra.createHistory);
     mutation(history);
     extra.createHistory = history;
+  });
+
+  Future<void> updateRecentDirectories(void Function(List<String>) mutation) => updateExtra((extra) {
+    final directories = List<String>.of(extra.recentDownloadDirectories);
+    mutation(directories);
+    extra.recentDownloadDirectories = normalizeRecentDownloadDirectories(directories);
   });
 }
 
@@ -236,6 +249,14 @@ void _bindStorage(CapabilityRegistry registry, _ConfigStore configStore) {
     })
     ..bind(StorageMethods.clearCreateHistory, (_) async {
       await configStore.updateHistory((history) => history.clear());
+      return const RpcUnit();
+    })
+    ..bind(
+      StorageMethods.getRecentDownloadDirectories,
+      (_) async => (await configStore.get()).extra.recentDownloadDirectories,
+    )
+    ..bind(StorageMethods.saveRecentDownloadDirectory, (directory) async {
+      await configStore.updateRecentDirectories((directories) => directories.insert(0, directory));
       return const RpcUnit();
     });
 }

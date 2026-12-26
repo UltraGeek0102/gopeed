@@ -1,4 +1,6 @@
 {
+  "autoCloseWhenAllTasksDone": "Avsluta när alla hämtningar är klara",
+  "autoCloseWhenAllTasksDoneDescription": "Gäller endast för den här sessionen. Reglaget återställs när du startar om Gopeed.",
   "unableOpenDownloadProgressWindow": "Det gick inte att öppna förloppsfönstret för hämtningen",
   "cancelDownload": "Avbryt hämtningen",
   "downloadProgressWindow": "Förloppsfönster för hämtningar",
@@ -26,6 +28,9 @@
   "createAction": "Skapa",
   "directDownload": "Direkthämtning",
   "advancedOptions": "Avancerade alternativ",
+  "batchOptions": "Gruppalternativ",
+  "invalidOption": "Ogiltigt alternativ",
+  "batchOptionUnavailable": "Gruppalternativet är inte tillgängligt. Filens standardvärde används",
   "followSettings": "Följ appens inställningar",
   "downloadLink": "Hämtningslänk",
   "downloadLinkValid": "Ange en hämtningslänk",

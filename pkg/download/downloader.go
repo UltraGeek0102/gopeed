@@ -56,8 +56,9 @@ const (
 )
 
 var (
-	ErrTaskNotFound        = errors.New("task not found")
-	ErrUnSupportedProtocol = errors.New("unsupported protocol")
+	ErrTaskNotFound         = errors.New("task not found")
+	ErrUnSupportedProtocol  = errors.New("unsupported protocol")
+	ErrUnsupportedOperation = errors.New("unsupported operation")
 )
 
 type Listener func(event *Event)
@@ -104,6 +105,7 @@ type Progress struct {
 }
 
 type Downloader struct {
+	previews            sync.Map
 	backgroundCtx       context.Context
 	cancelBackground    context.CancelFunc
 	protocolJobs        *protocolScheduler
@@ -507,12 +509,6 @@ func (d *Downloader) setupFetcher(fm fetcher.FetcherManager, fetcher fetcher.Fet
 	}
 	// Get proxy config, task request proxy config has higher priority, then use global proxy config
 	ctl.GetProxy = func(requestProxy *base.RequestProxy) func(*gohttp.Request) (*url.URL, error) {
-		// Registry-backed blob URLs are loopback capability URLs and must never be
-		// sent through a configured proxy. Only exact, currently registered URLs
-		// take this path; everything else keeps normal HTTP proxy behavior.
-		if d.blob != nil && fetcher != nil && fetcher.Meta() != nil && fetcher.Meta().Req != nil && d.blob.IsURL(fetcher.Meta().Req.URL) {
-			return nil
-		}
 		if requestProxy == nil {
 			return d.cfg.Proxy.ToHandler()
 		}
@@ -630,7 +626,14 @@ func (d *Downloader) Resolve(req *base.Request) (*ResolveResult, error) {
 
 // ResolveWithID lets a preview cancel before metadata is available. Clients
 // that do not supply an ID retain the server-generated resource ID behavior.
-func (d *Downloader) ResolveWithID(id string, req *base.Request) (rr *ResolveResult, err error) {
+func (d *Downloader) ResolveWithID(id string, req *base.Request) (*ResolveResult, error) {
+	return d.ResolveTask(base.ResolveTask{ID: id, Req: req})
+}
+
+// ResolveTask scopes extension dispatch by identity. Fallback controls only
+// the protocol resolver, never whether other extensions may run.
+func (d *Downloader) ResolveTask(task base.ResolveTask) (rr *ResolveResult, err error) {
+	id, req := task.ID, task.Req
 	if id == "" {
 		id, err = gonanoid.New()
 		if err != nil {
@@ -663,12 +666,34 @@ func (d *Downloader) ResolveWithID(id string, req *base.Request) (rr *ResolveRes
 		}
 	}()
 	ensureRequestRawURL(req)
-	res, err := d.triggerOnResolve(req)
+	d.applyHTTPHeaderRules(req)
+	p := newFilePreview(d)
+	defer func() {
+		if p.id == "" {
+			p.close()
+		}
+	}()
+	res, err := d.resolveTaskExtensions(task, p)
 	if err != nil {
 		return nil, err
 	}
 	if res != nil && len(res.Files) > 0 {
-		return &ResolveResult{Res: res, SuggestedDownloadDir: d.suggestedDownloadDir(res)}, nil
+		if err := p.open(d, res); err != nil {
+			return nil, err
+		}
+		result := &ResolveResult{PreviewID: p.id, Res: res, SuggestedDownloadDir: d.suggestedDownloadDir(res)}
+		if len(res.Options) > 0 {
+			result.ExtensionIdentity, result.ExtensionTitle = p.providerIdentity, p.providerTitle
+		}
+		return result, nil
+	}
+	if req.ExtensionConfig().Fallback != nil && !*req.Extension.Fallback {
+		return nil, errors.New("no extension returned downloadable files")
+	}
+	if req.BrowserAnchor() != nil {
+		// Browser credentials are for the selected resolver only. A generic
+		// fetcher must not inherit them when the resolver declines the link.
+		req = &base.Request{URL: req.URL, RawURL: req.URL}
 	}
 	f, err := d.buildFetcher(req.URL)
 	if err != nil {
@@ -778,7 +803,12 @@ func (d *Downloader) CreateDirect(req *base.Request, opts *base.Options) (taskId
 }
 
 func (d *Downloader) createDirect(req *base.Request, opts *base.Options, groupID string) (taskId string, err error) {
+	if err := req.Validate(); err != nil {
+		return "", err
+	}
+
 	ensureRequestRawURL(req)
+	d.applyHTTPHeaderRules(req)
 	var fetcher fetcher.Fetcher
 	fetcher, err = d.buildFetcher(req.URL)
 	if err != nil {
@@ -1111,6 +1141,59 @@ func (d *Downloader) Patch(id string, req *base.Request, opts *base.Options) err
 	// Emit outside task.lock so listeners may safely call back into Patch/Pause.
 	d.emit(EventKeyProgress, task)
 
+	return nil
+}
+
+// FinishTask stops post-download work such as BT seeding for a completed task.
+// The task stays done and keeps its files, progress and uploaded counters.
+// Finishing an already stopped task or calling it repeatedly succeeds.
+func (d *Downloader) FinishTask(id string) error {
+	task := d.GetTask(id)
+	if task == nil {
+		return ErrTaskNotFound
+	}
+
+	if err := func() error {
+		task.lock.Lock()
+		defer task.lock.Unlock()
+		if task.lifetime != nil && task.lifetime.deleted.Load() {
+			return ErrTaskNotFound
+		}
+
+		task.statusLock.Lock()
+		status := task.Status
+		f := task.fetcher
+		task.statusLock.Unlock()
+		if status != base.DownloadStatusDone {
+			return fmt.Errorf("%w: task is not done", ErrUnsupportedOperation)
+		}
+		if f == nil && task.fetcherManager != nil && task.Meta != nil && task.Meta.Req != nil {
+			if err := d.restoreTask(task); err != nil {
+				return err
+			}
+			f = task.fetcher
+		}
+		finisher, ok := f.(fetcher.Finisher)
+		if !ok {
+			return fmt.Errorf("%w: task protocol %s does not support finish", ErrUnsupportedOperation, task.Protocol)
+		}
+		if err := finisher.Finish(); err != nil {
+			return err
+		}
+
+		task.statusLock.Lock()
+		task.Uploading = false
+		task.statusLock.Unlock()
+		if task.fetcherManager != nil && task.fetcher != nil {
+			return d.saveTask(task)
+		}
+		return d.putTaskRecord(task, task.clone())
+	}(); err != nil {
+		return err
+	}
+
+	// Emit outside task.lock so listeners may safely call back into the task.
+	d.emit(EventKeyProgress, task)
 	return nil
 }
 
@@ -1615,12 +1698,14 @@ func (d *Downloader) RuntimeStatus(id string) (*TaskRuntimeStatus, error) {
 		return result, nil
 	}
 
-	result.Total = task.Meta.Res.Size
 	if task.fetcher == nil {
+		result.Total = task.Meta.Res.Size
 		return result, nil
 	}
 
 	fileProgress := task.fetcher.Progress()
+	defer task.lockResource()()
+	result.Total = task.Meta.Res.Size
 	var selectedFiles []int
 	if task.Meta.Opts != nil {
 		selectedFiles = task.Meta.Opts.SelectFiles
@@ -1720,6 +1805,7 @@ func (d *Downloader) Close() error {
 		return nil
 	}
 	d.cancelBackground()
+	d.dropPreviews("")
 	d.closeResolvedResources()
 	d.waitForExtensionGit()
 	if d.protocolJobs != nil {
@@ -1733,6 +1819,7 @@ func (d *Downloader) Close() error {
 
 	closeArr := []func() error{
 		d.pauseAll,
+		d.pauseFailedTasks,
 	}
 	for _, fm := range d.cfg.FetchManagers {
 		closeArr = append(closeArr, fm.Close)
@@ -1750,6 +1837,25 @@ func (d *Downloader) Close() error {
 		}
 	}
 	return lastErr
+}
+
+// pauseFailedTasks releases the fetchers of failed tasks, which pauseAll skips.
+// A task that failed before its first start still holds its resolve data open.
+func (d *Downloader) pauseFailedTasks() (err error) {
+	for _, task := range d.tasks {
+		task.statusLock.Lock()
+		failed := task.Status == base.DownloadStatusError
+		task.statusLock.Unlock()
+		if !failed {
+			continue
+		}
+		task.lock.Lock()
+		if task.fetcher != nil {
+			err = errors.Join(err, task.fetcher.Pause())
+		}
+		task.lock.Unlock()
+	}
+	return
 }
 
 func (d *Downloader) Clear() error {
@@ -1913,6 +2019,10 @@ func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
 		next.GithubMirror = util.DeepClone(d.cfg.GithubMirror)
 	}
 	if err := next.GithubMirror.Validate(); err != nil {
+		d.configLock.Unlock()
+		return err
+	}
+	if err := next.ValidateHTTPHeaderRules(); err != nil {
 		d.configLock.Unlock()
 		return err
 	}
@@ -2241,7 +2351,7 @@ func (d *Downloader) handleOnErrorForFetcher(task *Task, err error, resetFetcher
 		task.lock.Unlock()
 		return
 	}
-	if !d.markTaskError(task, err) {
+	if !d.markTaskError(task, err, resetFetcher) {
 		task.lock.Unlock()
 		return
 	}
@@ -2977,7 +3087,7 @@ func (d *Downloader) markTaskDoneForFetcher(task *Task, expected fetcher.Fetcher
 	return true
 }
 
-func (d *Downloader) markTaskError(task *Task, err error) bool {
+func (d *Downloader) markTaskError(task *Task, err error, sourceFailed bool) bool {
 	if task == nil || task.statusLock == nil {
 		return false
 	}
@@ -2985,6 +3095,17 @@ func (d *Downloader) markTaskError(task *Task, err error) bool {
 	defer task.statusLock.Unlock()
 	if task.lifetime.deleted.Load() || task.Status != base.DownloadStatusRunning {
 		return false
+	}
+	// A failed stream can end the local HTTP response cleanly. The bytes
+	// produced before the upstream failure are not the final file size.
+	if sourceFailed && d.blob != nil && task.Meta != nil && task.Meta.Req != nil && task.Meta.Res != nil && task.Meta.Opts != nil {
+		if meta, e := d.blob.Metadata(task.Meta.Req.URL); e == nil && meta.Size <= 0 {
+			size := max(int64(0), task.Meta.Opts.Size)
+			task.Meta.Res.Size = size
+			if files := task.Meta.Res.Files; len(files) == 1 && files[0] != nil {
+				files[0].Size = size
+			}
+		}
 	}
 	task.fail(err)
 	task.runGeneration++
